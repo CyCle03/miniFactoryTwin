@@ -49,7 +49,7 @@ async def receive_state(state: MachineState) -> None:
 
 
 async def receive_event(event: MachineEvent) -> None:
-    history.record_event(event)
+    await asyncio.to_thread(history.record_event, event)
 
 
 async def receive_modbus_status(connected: bool, stale: bool, error: str | None) -> None:
@@ -126,7 +126,7 @@ cors_origins = [value.strip() for value in os.getenv(
     "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
 ).split(",") if value.strip()]
 app.add_middleware(
-    CORSMiddleware, allow_origins=cors_origins, allow_credentials=True,
+    CORSMiddleware, allow_origins=cors_origins, allow_credentials=False,
     allow_methods=["GET", "POST"], allow_headers=["Content-Type"],
 )
 

@@ -29,12 +29,17 @@ class WebSocketManager:
         async with self._lock:
             connections = list(self._connections)
 
-        stale: list[WebSocket] = []
-        for connection in connections:
+        async def _send_one(connection: WebSocket) -> WebSocket | None:
             try:
-                await connection.send_text(payload)
+                await asyncio.wait_for(connection.send_text(payload), timeout=1.0)
+                return None
             except Exception:
-                stale.append(connection)
+                return connection
+
+        if not connections:
+            return
+        results = await asyncio.gather(*(_send_one(c) for c in connections))
+        stale = [c for c in results if c is not None]
 
         if stale:
             async with self._lock:
