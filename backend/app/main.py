@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import logging
 import os
 import uuid
@@ -6,7 +7,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from fastapi import FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
@@ -164,8 +165,45 @@ async def get_state() -> MachineState:
     return latest_state
 
 
+def _extract_command_token(authorization: str | None, x_api_key: str | None) -> str | None:
+    if x_api_key:
+        return x_api_key.strip()
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization[7:].strip()
+    return None
+
+
+async def _record_command_audit(event_type: str, severity: EventSeverity, message: str) -> None:
+    await receive_event(
+        MachineEvent(
+            event_id=f"cmd-{uuid.uuid4().hex[:12]}",
+            session_id="api",
+            timestamp=datetime.now(timezone.utc),
+            severity=severity,
+            event_type=event_type,
+            message=message,
+            metadata={"source": data_source},
+        )
+    )
+
+
 @app.post("/api/commands", status_code=status.HTTP_202_ACCEPTED)
-async def post_command(command: CommandMessage) -> dict[str, str]:
+async def post_command(
+    command: CommandMessage,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+) -> dict[str, str]:
+    expected_token = os.getenv("MINIFACTORY_COMMAND_TOKEN", "").strip()
+    if expected_token:
+        provided = _extract_command_token(authorization, x_api_key)
+        if not provided or not hmac.compare_digest(provided, expected_token):
+            await _record_command_audit(
+                "COMMAND_REJECTED",
+                EventSeverity.WARNING,
+                f"Rejected unauthorized {command.command.value} command",
+            )
+            raise HTTPException(status_code=401, detail="Invalid or missing command token")
+
     if local_runtime is not None:
         await local_runtime.handle_command(command)  # type: ignore[union-attr]
     elif data_source == "modbus":
@@ -173,6 +211,11 @@ async def post_command(command: CommandMessage) -> dict[str, str]:
             raise HTTPException(status_code=503, detail="Modbus command was not acknowledged")
     elif not mqtt_bridge.publish_command(command):
         raise HTTPException(status_code=503, detail="MQTT broker is not connected")
+    await _record_command_audit(
+        "COMMAND_ACCEPTED",
+        EventSeverity.INFO,
+        f"Accepted {command.command.value} command via {data_source}",
+    )
     logger.info("Applied %s command through %s", command.command.value, data_source)
     return {"status": "accepted", "command": command.command.value, "source": data_source}
 

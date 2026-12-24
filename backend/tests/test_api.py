@@ -42,3 +42,38 @@ def test_inspection_image_endpoint_only_serves_supported_local_files() -> None:
             asyncio.run(main.inspection_image("secret.txt"))
         with pytest.raises(HTTPException):
             asyncio.run(main.inspection_image("../secret.txt"))
+
+
+def test_command_auth_guard_and_audit_trail(monkeypatch: pytest.MonkeyPatch) -> None:
+    with TemporaryDirectory() as directory:
+        main.history = HistoryRepository(f"{directory}/command_audit.db")
+        handled: list[str] = []
+
+        class _StubRuntime:
+            async def handle_command(self, cmd) -> None:
+                handled.append(cmd.command.value)
+
+        monkeypatch.setattr(main, "local_runtime", _StubRuntime())
+        cmd = main.CommandMessage(command="start")
+
+        # 1. Opt-in token unset -> loopback/demo mode works and records audit event
+        monkeypatch.delenv("MINIFACTORY_COMMAND_TOKEN", raising=False)
+        res = asyncio.run(main.post_command(cmd))
+        assert res["status"] == "accepted"
+        assert handled == ["start"]
+        events = main.history.events(limit=10)
+        assert any(e["event_type"] == "COMMAND_ACCEPTED" for e in events)
+
+        # 2. Opt-in token set -> missing/wrong token rejected (401) with audit event
+        monkeypatch.setenv("MINIFACTORY_COMMAND_TOKEN", "secret-operator-token")
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(main.post_command(cmd, authorization="Bearer wrong", x_api_key=None))
+        assert exc_info.value.status_code == 401
+        events = main.history.events(limit=10)
+        assert any(e["event_type"] == "COMMAND_REJECTED" for e in events)
+
+        # 3. Matching Bearer or X-API-Key token succeeds
+        res2 = asyncio.run(main.post_command(cmd, authorization="Bearer secret-operator-token", x_api_key=None))
+        assert res2["status"] == "accepted"
+        res3 = asyncio.run(main.post_command(cmd, authorization=None, x_api_key="secret-operator-token"))
+        assert res3["status"] == "accepted"
